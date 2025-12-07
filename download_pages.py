@@ -1,6 +1,7 @@
 import requests
 import os
 import re
+import subprocess
 from urllib.parse import urljoin
 from dotenv import load_dotenv
 
@@ -31,12 +32,105 @@ def generate_url_pattern(original_url, page_part, padding):
     pattern = re.sub(r'(page)\d+', f'\\1{{page:0{padding}d}}', original_url)
     return pattern
 
-def download_book_pages(base_url, start_page=1, end_page=10, output_dir="pages"):
+def extract_base_url(curl_command):
     """
-    Скачивает страницы книги по URL с изменением номера страницы
+    Извлекает базовый URL из CURL команды для определения паттерна страниц
+    """
+    try:
+        # Убираем обратные слэши и объединяем строки
+        lines = []
+        for line in curl_command.split('\n'):
+            line = line.strip()
+            if line and not line.startswith('#'):
+                if line.endswith('\\'):
+                    line = line[:-1].strip()
+                lines.append(line)
+        
+        curl_line = ' '.join(lines)
+        
+        # Простое извлечение URL - первое слово после curl
+        parts = curl_line.split()
+        if len(parts) > 1 and parts[0] == 'curl':
+            return parts[1].strip('"\'')
+        
+        return None
+    except Exception as e:
+        print(f"❌ Ошибка извлечения URL: {e}")
+        return None
+
+def create_curl_for_page(original_curl, new_url):
+    """
+    Создает CURL команду для новой страницы, заменяя URL в оригинальной команде
+    """
+    try:
+        # Убираем обратные слэши и объединяем строки
+        lines = []
+        for line in original_curl.split('\n'):
+            line = line.strip()
+            if line and not line.startswith('#'):
+                if line.endswith('\\'):
+                    line = line[:-1].strip()
+                lines.append(line)
+        
+        curl_line = ' '.join(lines)
+        
+        # Находим и заменяем URL
+        parts = curl_line.split()
+        if len(parts) > 1 and parts[0] == 'curl':
+            new_parts = [parts[0]]
+            new_parts.append(f"'{new_url}'")
+            new_parts.extend(parts[2:])
+            return ' '.join(new_parts)
+        
+        return None
+    except Exception as e:
+        print(f"❌ Ошибка создания CURL: {e}")
+        return None
+
+def execute_curl(curl_command, output_file):
+    """
+    Выполняет CURL команду и сохраняет результат в файл
+    """
+    try:
+        result = subprocess.run(curl_command, shell=True, capture_output=True, timeout=30)
+        
+        if result.returncode == 0:
+            # Проверяем что мы получили (изображение или HTML)
+            content = result.stdout
+            content_type = 'unknown'
+            
+            # Пытаемся определить тип контента
+            if content.startswith(b'\xFF\xD8\xFF'):
+                content_type = 'JPEG'
+            elif content.startswith(b'\x89PNG\r\n\x1a\n'):
+                content_type = 'PNG'
+            elif content.startswith(b'<!DOCTYPE') or content.startswith(b'<html'):
+                content_type = 'HTML'
+            
+            print(f"📄 Тип контента: {content_type}, размер: {len(content)} байт")
+            
+            # Если это HTML, покажем первые байты для отладки
+            if content_type == 'HTML':
+                print(f"🔍 Начало ответа: {content[:200]}")
+            
+            with open(output_file, 'wb') as f:
+                f.write(content)
+            return True
+        else:
+            print(f"❌ CURL ошибка: {result.stderr.decode()}")
+            return False
+    except subprocess.TimeoutExpired:
+        print(f"❌ Таймаут выполнения CURL")
+        return False
+    except Exception as e:
+        print(f"❌ Ошибка выполнения CURL: {e}")
+        return False
+
+def download_book_pages(start_page=1, end_page=10, output_dir="pages"):
+    """
+    Скачивает страницы книги используя CURL команды из .env файла
     
     Args:
-        base_url: Базовый URL с плейсхолдером {page} для номера страницы
         start_page: Начальная страница (по умолчанию 1)
         end_page: Конечная страница (по умолчанию 10)
         output_dir: Директория для сохранения изображений
@@ -45,32 +139,22 @@ def download_book_pages(base_url, start_page=1, end_page=10, output_dir="pages")
     # Создаем директорию для сохранения
     os.makedirs(output_dir, exist_ok=True)
     
-    # Заголовки из вашего curl запроса
-    headers = {
-        'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'Pragma': 'no-cache',
-        'Referer': 'https://history-lib.ru/cache/medialib2/6be597b1e3b60bcf/book.html',
-        'Sec-Fetch-Dest': 'image',
-        'Sec-Fetch-Mode': 'no-cors',
-        'Sec-Fetch-Site': 'same-origin',
-        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
-        'sec-ch-ua': '"Google Chrome";v="143", "Chromium";v="143", "Not A(Brand";v="24"',
-        'sec-ch-ua-mobile': '?0',
-        'sec-ch-ua-platform': '"Linux"'
-    }
+    # Получаем CURL команду из .env
+    original_curl = os.getenv('CURL_COMMAND')
     
-    # Cookies из вашего запроса
-    cookies = {
-        '0033cc8b45ae3cd2943b785b5264dd80': '3v7hcnkkrdb084dii7aqigkm86',
-        'plg_system_webauth': '1'
-    }
+    if not original_curl:
+        print("❌ CURL_COMMAND не указана в .env файле")
+        return
     
-    session = requests.Session()
-    session.headers.update(headers)
-    session.cookies.update(cookies)
+    # Извлекаем базовый URL для определения паттерна
+    base_url = extract_base_url(original_curl)
+    
+    if not base_url:
+        print("❌ Не удалось извлечь URL из CURL команды")
+        return
+    
+    print(f"🔗 Базовый URL: {base_url}")
+    print("📋 Используется оригинальная CURL команда с заменой URL")
     
     # Извлекаем паттерн страниц из URL
     page_part, padding = extract_page_pattern(base_url)
@@ -81,50 +165,89 @@ def download_book_pages(base_url, start_page=1, end_page=10, output_dir="pages")
     # Генерируем паттерн для URL
     url_pattern = generate_url_pattern(base_url, page_part, padding)
     print(f"🔍 Обнаружен паттерн страниц: {page_part} (padding: {padding})")
+    print(f"🔗 Базовый URL: {base_url}")
+    print(f"🔗 Паттерн URL: {url_pattern}")
+    
+    # Показываем первые несколько URL для проверки
+    print("📋 Первые 5 URL которые будут запрошены:")
+    for i in range(1, 6):
+        test_url = url_pattern.format(page=i)
+        print(f"   {i}: {test_url}")
+    
+    # Проверяем первую страницу перед началом
+    print("\n🔍 Проверяю первую страницу...")
+    test_curl = create_curl_for_page(original_curl, url_pattern.format(page=1))
+    if test_curl:
+        result = subprocess.run(test_curl, shell=True, capture_output=True, timeout=10)
+        if result.returncode == 0:
+            content = result.stdout
+            print(f"🔍 Ответ сервера: {content[:100]}")
+            if not (b'404' in content or b'Not Found' in content or b'<!DOCTYPE' in content):
+                print("✅ Первая страница найдена")
+            else:
+                print("❌ Первая страница не найдена! Проверьте паттерн URL")
+                return
+        else:
+            print(f"❌ Ошибка проверки первой страницы: {result.stderr.decode()}")
+            return
+    else:
+        print("🚀 Начинаю скачивание...")
     
     for page_num in range(start_page, end_page + 1):
         # Формируем URL с номером страницы
-        url = url_pattern.format(page=page_num)
+        new_url = url_pattern.format(page=page_num)
+        
+        # Создаем CURL команду для новой страницы
+        page_curl = create_curl_for_page(original_curl, new_url)
+        
+        if not page_curl:
+            print(f"❌ Не удалось создать CURL для страницы {page_num}")
+            continue
         
         try:
             print(f"Скачиваю страницу {page_num}...")
-            response = session.get(url, timeout=30)
             
-            if response.status_code == 200:
-                # Сохраняем изображение в PNG формате
-                filename = f"page{page_num:04d}.png"
-                filepath = os.path.join(output_dir, filename)
-                
-                with open(filepath, 'wb') as f:
-                    f.write(response.content)
-                
-                print(f"✓ Страница {page_num} сохранена как {filename}")
-                
-            elif response.status_code == 404:
-                print(f"✗ Страница {page_num} не найдена (404)")
-                break  # Прерываем цикл, если страницы закончились
-                
+            # Сохраняем изображение в оригинальном формате (из URL)
+            url_extension = new_url.split('.')[-2].split('?')[0]  # Берем расширение перед параметрами
+            if url_extension.lower() in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
+                extension = url_extension.lower()
+                if extension == 'jpeg':
+                    extension = 'jpg'
             else:
-                print(f"✗ Ошибка при скачивании страницы {page_num}: {response.status_code}")
+                extension = 'jpg'  # по умолчанию
+            
+            filename = f"page{page_num:04d}.{extension}"
+            filepath = os.path.join(output_dir, filename)
+            
+            # Выполняем CURL команду
+            if execute_curl(page_curl, filepath):
+                # Проверяем что файл не является 404 ошибкой
+                if os.path.exists(filepath):
+                    file_size = os.path.getsize(filepath)
+                    if file_size < 1000:  # Если файл слишком маленький, вероятно это HTML ошибка
+                        with open(filepath, 'rb') as f:
+                            content = f.read(200)  # Читаем первые 200 байт
+                            if b'404' in content or b'Not Found' in content or b'<!DOCTYPE' in content:
+                                print(f"✗ Страница {page_num} не найдена (404 ошибка)")
+                                os.remove(filepath)
+                                break
+                    print(f"✓ Страница {page_num} сохранена как {filename}")
+            else:
+                print(f"✗ Ошибка при скачивании страницы {page_num}")
+                break
                 
-        except requests.RequestException as e:
-            print(f"✗ Ошибка запроса для страницы {page_num}: {e}")
+        except Exception as e:
+            print(f"✗ Ошибка для страницы {page_num}: {e}")
             continue
     
     print(f"Завершено. Страницы сохранены в директории: {output_dir}")
 
 if __name__ == "__main__":
     # ===== НАСТРОЙКИ ИЗ .env ФАЙЛА =====
-    base_url = os.getenv('BASE_URL')
     start_page = int(os.getenv('START_PAGE', 1))
     end_page = int(os.getenv('END_PAGE', 50))
     output_dir = os.getenv('OUTPUT_DIR', 'pages')
     
-    # Проверка обязательных параметров
-    if not base_url:
-        print("❌ Ошибка: BASE_URL не указан в .env файле")
-        exit(1)
-    
     # ====================
     
-    download_book_pages(base_url, start_page=start_page, end_page=end_page, output_dir=output_dir)
+    download_book_pages(start_page=start_page, end_page=end_page, output_dir=output_dir)
