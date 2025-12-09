@@ -15,7 +15,7 @@ def extract_page_pattern(url):
     # Ищем паттерн типа page0008_2, page0008, page008 и т.д.
     match = re.search(r'(page\d+)(?:_\d+)?', url)
     if match:
-        page_part = match.group(1)
+        page_part = match.group(0)  # Берем полный матч включая _3 если есть
         # Определяем количество цифр в номере страницы
         page_number_match = re.search(r'\d+', page_part)
         if page_number_match:
@@ -28,8 +28,14 @@ def generate_url_pattern(original_url, page_part, padding):
     """
     Генерирует паттерн URL для замены номеров страниц
     """
-    # Заменяем конкретный номер страницы на плейсхолдер
-    pattern = re.sub(r'(page)\d+', f'\\1{{page:0{padding}d}}', original_url)
+    # Извлекаем базовую часть и суффикс
+    if '_' in page_part:
+        base_part = page_part.split('_')[0]  # page0005
+        suffix = '_' + page_part.split('_')[1]  # _3
+        # Используем regex для замены только цифр в base_part
+        pattern = re.sub(f'{re.escape(base_part)}', f'page{{page:0{padding}d}}', original_url)
+    else:
+        pattern = re.sub(f'{re.escape(page_part)}', f'page{{page:0{padding}d}}', original_url)
     return pattern
 
 def extract_base_url(curl_command):
@@ -174,24 +180,7 @@ def download_book_pages(start_page=1, end_page=10, output_dir="pages"):
         test_url = url_pattern.format(page=i)
         print(f"   {i}: {test_url}")
     
-    # Проверяем первую страницу перед началом
-    print("\n🔍 Проверяю первую страницу...")
-    test_curl = create_curl_for_page(original_curl, url_pattern.format(page=1))
-    if test_curl:
-        result = subprocess.run(test_curl, shell=True, capture_output=True, timeout=10)
-        if result.returncode == 0:
-            content = result.stdout
-            print(f"🔍 Ответ сервера: {content[:100]}")
-            if not (b'404' in content or b'Not Found' in content or b'<!DOCTYPE' in content):
-                print("✅ Первая страница найдена")
-            else:
-                print("❌ Первая страница не найдена! Проверьте паттерн URL")
-                return
-        else:
-            print(f"❌ Ошибка проверки первой страницы: {result.stderr.decode()}")
-            return
-    else:
-        print("🚀 Начинаю скачивание...")
+    print("🚀 Начинаю скачивание...")
     
     for page_num in range(start_page, end_page + 1):
         # Формируем URL с номером страницы
@@ -208,7 +197,8 @@ def download_book_pages(start_page=1, end_page=10, output_dir="pages"):
             print(f"Скачиваю страницу {page_num}...")
             
             # Сохраняем изображение в оригинальном формате (из URL)
-            url_extension = new_url.split('.')[-2].split('?')[0]  # Берем расширение перед параметрами
+            url_path = new_url.split('?')[0]  # Убираем параметры
+            url_extension = url_path.split('.')[-1]  # Берем последнее расширение
             if url_extension.lower() in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
                 extension = url_extension.lower()
                 if extension == 'jpeg':
